@@ -558,12 +558,118 @@ class BlackHole:
       self.colors[:, 0] = np.clip(outer_dust + glow_peak + core_heat, 0, 1)
       self.colors[:, 1] = np.clip(glow_peak * 0.7 + core_heat, 0, 1)
       self.colors[:, 2] = np.clip(core_heat * 0.7 + glow_peak * 0.2, 0, 1)
-      
-      variation = np.random.uniform(0.8, 1.2, self.n)
-      self.colors[:, :3] *= variation[:, np.newaxis]
-      
-      self.colors[:, 3] = np.clip(0.15 * (1.0 - t**0.5) * variation, 0, 0.3)
-  
+
+      # --- Doppler beaming: the side of the disk orbiting toward the camera
+      # reads brighter, the receding side dimmer. Approximated in the disk's
+      # own local space (pre ring-tilt/translate) by rotating the camera
+      # position into that space by the current tilt offset - self.pos here
+      # is local-space, since BlackHole.draw applies the tilt/translate via
+      # the GL modelview matrix afterwards. Note BlackHole.draw actually
+      # applies that rotate+translate twice (once for the sphere, again for
+      # the ring) - a pre-existing quirk elsewhere in the file - so this is
+      # an approximation that's exact at the default tilt and drifts slightly
+      # at large tilt values; out of scope to fix here.
+      cam_pos = globals().get('glCameraPosition', AppSettings["Camera_Settings"].get("Camera_Offset", [0.0, 15.0, 15.0]))
+      ring_offset_deg = AppSettings["BlackHole_Settings"]["Rings"].get("BlackHole_RingRotationOffset", 90)
+      bh_pos = AppSettings["BlackHole_Settings"]["BlackHole_Position"]
+      inv_theta = math.radians(-ring_offset_deg)
+      cos_i, sin_i = math.cos(inv_theta), math.sin(inv_theta)
+      cam_rel_x = cam_pos[0] - bh_pos[0]
+      cam_rel_y = cam_pos[1] - bh_pos[1]
+      cam_rel_z = cam_pos[2] - bh_pos[2]
+      cam_local_x = cam_rel_x
+      cam_local_y = cam_rel_y * cos_i - cam_rel_z * sin_i
+      cam_local_z = cam_rel_y * sin_i + cam_rel_z * cos_i
+
+      dx = cam_local_x - self.pos[:, 0]
+      dy = cam_local_y - self.pos[:, 1]
+      dz = cam_local_z - self.pos[:, 2]
+      to_cam_len = np.sqrt(dx * dx + dy * dy + dz * dz)
+      to_cam_len[to_cam_len < 1e-6] = 1e-6
+
+      tangent_x = -sin_theta
+      tangent_z = cos_theta
+
+      beaming = np.clip((tangent_x * dx + tangent_z * dz) / to_cam_len, -1.0, 1.0)
+      doppler_factor = 1.0 + 0.3 * beaming
+
+      # Subtle photon-ring style brightness bump right at the inner disk edge.
+      photon_ring_boost = 1.0 + 0.5 * np.exp(-60.0 * (t - 0.04) ** 2)
+      brightness_boost = doppler_factor * photon_ring_boost
+
+      self.colors[:, :3] *= self.variation[:, np.newaxis]
+      self.colors[:, :3] *= brightness_boost[:, np.newaxis]
+
+      # RGB above is already clipped to [0,1] per-channel before this point and
+      # the disk uses additive blending (GL_SRC_ALPHA, GL_ONE), so most of the
+      # brightening/dimming from beaming would otherwise be lost to clamping.
+      # Alpha is where the headroom actually lives, so fold the boost in there
+      # too - that's what makes the approaching side visibly glow instead of
+      # just tinting. Ceiling raised from the original 0.3 (which made the
+      # ~100k-particle disk read as a barely-visible dust haze rather than a
+      # disk) to 0.42 - kept short of the 0.3->0.6-0.65 range floated
+      # elsewhere, since this cap now also combines with a larger particle
+      # count and bigger point sprites (see Particle_Amount/Particle_Size
+      # defaults) and additive blending stacks all three multiplicatively;
+      # pushing further risked the inner disk clipping to flat white and
+      # losing the core_heat/glow_peak color ramp entirely.
+      self.colors[:, 3] = np.clip(0.18 * (1.0 - t**0.5) * self.variation * brightness_boost, 0, 0.42)
+
+      # --- Visual-only lensing bend (draw-time only, NOT physics): self.pos
+      # above stays the true orbital position used for pull force, respawn,
+      # and the Doppler beaming block - none of that is touched. This block
+      # instead builds self.renderPos, a separate array only ever consumed by
+      # draw()'s glVertexPointer, so particles passing near the hole on the
+      # far side (from the camera's view) appear pushed outward in screen
+      # space around the silhouette - a lightweight stand-in for the real
+      # ray-bending the GravitationalLensing shader does independently for
+      # starlight, since without this the disk particles were rendered via a
+      # completely ordinary straight-line projection with nothing coupling
+      # them to that shader's math.
+      #
+      # Uses the DOUBLED tilt (-2*ring_offset_deg, matching uRingTiltRad /
+      # toDiskLocal in the shader) to build the camera-local view axis below,
+      # not the single-tilt approximation the Doppler block above uses (that
+      # block documents its single-tilt choice as drifting at large tilt
+      # values - reusing it here would misalign the bend with where the disk
+      # actually renders).
+      bend_theta = math.radians(-2.0 * ring_offset_deg)
+      cos_b, sin_b = math.cos(bend_theta), math.sin(bend_theta)
+      cam_b_x = cam_rel_x
+      cam_b_y = cam_rel_y * cos_b - cam_rel_z * sin_b
+      cam_b_z = cam_rel_y * sin_b + cam_rel_z * cos_b
+      cam_b_len = max(math.sqrt(cam_b_x**2 + cam_b_y**2 + cam_b_z**2), 1e-6)
+      view_x, view_y, view_z = cam_b_x / cam_b_len, cam_b_y / cam_b_len, cam_b_z / cam_b_len
+
+      # depth = how far along the camera->hole axis each particle sits;
+      # negative means the particle is on the far side of the hole as seen
+      # from the camera (a candidate to be visually "wrapped" around it).
+      depth = self.pos[:, 0] * view_x + self.pos[:, 1] * view_y + self.pos[:, 2] * view_z
+      perp_x = self.pos[:, 0] - depth * view_x
+      perp_y = self.pos[:, 1] - depth * view_y
+      perp_z = self.pos[:, 2] - depth * view_z
+      b_len = np.sqrt(perp_x**2 + perp_y**2 + perp_z**2)
+      b_safe = np.maximum(b_len, 1e-6)
+
+      # Deflection-like falloff (push ~ horizonR^2 / impact-parameter),
+      # gated to only affect particles that are both behind the hole from
+      # the camera's viewpoint and within ~2.5x this object's (already-1.2x)
+      # eventHorizonRadius of the camera->hole axis. Push coefficient raised
+      # 0.6->2.2 by request ("refraction... barely noticeable") - the
+      # physically-scaled push was too subtle to read against particles
+      # this size; this is a deliberately exaggerated stylized smear, not a
+      # rigorous geodesic, same spirit as the shader's own Bend_Strength.
+      bend_influence_radius = self.eventHorizonRadius * 2.5
+      push = 2.2 * (self.eventHorizonRadius ** 2) / np.maximum(b_safe, self.eventHorizonRadius)
+      gate_behind = np.clip(np.clip(-depth, 0.0, None) / bend_influence_radius, 0.0, 1.0)
+      gate_near = np.clip(1.0 - b_len / bend_influence_radius, 0.0, 1.0)
+      gate = gate_behind * gate_near
+
+      self.renderPos = self.pos.copy()
+      self.renderPos[:, 0] += (perp_x / b_safe) * push * gate
+      self.renderPos[:, 1] += (perp_y / b_safe) * push * gate
+      self.renderPos[:, 2] += (perp_z / b_safe) * push * gate
+
     def create_gas_texture(self):
       size = 32
       data = np.zeros((size, size, 4), dtype='uint8')
