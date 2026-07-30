@@ -395,6 +395,27 @@ class Starfield:
     glDepthMask(GL_TRUE)
 
 def CalculateUnitDist(bhm, radius, ReturnKmPerUnit=False, ReturnToUnit=False, UnitAmount=0) -> float:
+  """Bridges real-world Schwarzschild-radius physics (km) and OpenGL scene
+  units, using the fact that the black hole's chosen scene `radius` always
+  represents its Schwarzschild radius in km. All three modes derive from
+  km_per_unit = (Schwarzschild radius in km) / (scene-unit radius):
+    - default: returns the Schwarzschild radius itself, in scene units
+      (i.e. how many scene units the event horizon should be drawn at).
+    - ReturnKmPerUnit=True: returns km_per_unit, the real-world distance
+      (km) that one scene unit represents - used to convert other scene
+      distances into km.
+    - ReturnToUnit=True: converts a real-world quantity `UnitAmount` (km,
+      or km/s for velocities) into scene units, via UnitAmount / km_per_unit.
+
+  Non-obvious: in default mode, `ehd_km / km_per_unit` algebraically reduces
+  to exactly `radius` - the bhm-dependent terms cancel completely. So the
+  event horizon's drawn size always equals the Radius slider regardless of
+  Mass; Mass only matters through the other two modes (it changes km_per_unit,
+  which affects orbital velocity/pull-force calculations elsewhere, but not
+  the horizon's visual size). This may be intentional (visual radius kept
+  independently controllable from mass) or an oversight in the original
+  design - flagging it here since it's easy to assume otherwise.
+  """
   constant_g = 6.67430e-11
   constant_c = 299792458
 
