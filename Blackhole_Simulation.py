@@ -701,8 +701,13 @@ class BlackHole:
       glEnableClientState(GL_COLOR_ARRAY)
       
       glPointSize(AppSettings["BlackHole_Settings"]["Rings"]["Particle_Size"])
-      
-      glVertexPointer(3, GL_FLOAT, 0, self.pos)
+
+      # renderPos (not pos) - see update()'s visual-only bend block. pos
+      # remains the true physics position; renderPos is pos plus a small
+      # camera-relative displacement so particles passing behind the hole
+      # visibly curve/smear outward instead of rendering via a plain
+      # straight-line projection.
+      glVertexPointer(3, GL_FLOAT, 0, self.renderPos)
       glColorPointer(4, GL_FLOAT, 0, self.colors)
       
       glDrawArrays(GL_POINTS, 0, self.n)
@@ -722,9 +727,7 @@ class BlackHole:
     self.ISCO_OuterDiskEdge_Radius = self.eventHorizonRadius * AppSettings["BlackHole_Settings"]["Rings"]["Ring_Size"]
     
     self.quadric = gluNewQuadric()
-    gluQuadricDrawStyle(self.quadric, GLU_SMOOTH)
-    gluQuadricDrawStyle(self.quadric, GL_TRUE)
-    
+
     self.bhRing = self.ParticleAcceleration(
       self.eventHorizonRadius * 1.2,
       self.ISCO_OuterDiskEdge_Radius
