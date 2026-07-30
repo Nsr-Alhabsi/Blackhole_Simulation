@@ -761,6 +761,503 @@ class BlackHole:
     glDepthMask(GL_TRUE)
     glPopMatrix()
 
+class GravitationalLensing:
+  """Fullscreen ray-marched fragment-shader background pass that renders the
+  Einstein-ring look (background starlight bent around the black hole).
+
+  This is intentionally NOT an FBO/render-to-texture + screen-space warp:
+  Display_Settings["Color_Accuracy"] requests 34x MSAA (no driver supports
+  that, so it's already silently clamped to whatever the driver allows),
+  and an FBO attachment sized at startup would still need its own resize
+  handling to track the real framebuffer (see Initalize.handleResize,
+  which keeps glViewport/gluPerspective in sync on VIDEORESIZE instead).
+  Screen-space UV warping also can't show background that the primary
+  render never covered (the "wraps over the top of the hole" look).
+
+  Instead this draws a raw clip-space quad (drawn with the projection/
+  modelview matrices temporarily reset to identity - see Initalize.runSetup
+  for the surrounding GL state save/restore) and, per pixel, ray-marches a
+  view ray from the camera, bending it via a simplified inverse-square
+  attraction term (same spirit as BlackHole.ParticleAcceleration.update's
+  `pullForce`, and as CalculateUnitDist's simplified physics elsewhere in
+  this file) toward the black hole's world position. This is a real-time
+  Newtonian-style deflection approximation, NOT a solved geodesic
+  integrator - it will not be metrically exact, only visually plausible.
+
+  Uses GLSL #version 120 (old-style gl_Vertex/gl_FragColor, no core-profile
+  `attribute`/`out` syntax) since pygame's GL context here is a legacy
+  compatibility profile, not core - this keeps the shader coexisting
+  cleanly with the rest of the file's glBegin/glEnd fixed-function code.
+
+  Compilation is wrapped in try/except: if it fails on this machine's
+  driver, `self.available` stays False and draw() becomes a no-op,
+  degrading gracefully to the existing CPU-side Starfield + glClearColor
+  background (see the Enable_Lensing check in runSetup).
+  """
+
+  VERTEX_SRC = """
+  #version 120
+  void main()
+  {
+    // gl_Vertex holds whatever we feed via glVertex2f() for the fullscreen
+    // quad below; the caller already resets projection/modelview to
+    // identity before drawing it, so this maps straight to clip space -
+    // no MVP transform needed here.
+    gl_Position = vec4(gl_Vertex.xy, 0.0, 1.0);
+  }
+  """
+
+  FRAGMENT_SRC = """
+  #version 120
+  #define MAX_STEPS 128
+
+  uniform mat4 uInvProjection;
+  uniform mat4 uInvModelview;
+  uniform vec3 uCameraPos;
+  uniform vec3 uBlackHolePos;
+  uniform float uEventHorizonRadius;
+  uniform float uBendStrength;
+  uniform int uRayMarchSteps;
+  uniform float uMaxDistance;
+  uniform vec2 uViewport;
+  // Disk-plane params, mirroring BlackHole.ParticleAcceleration's own inner/
+  // outer radius and BlackHole.draw's tilt, so the lensed disk image the
+  // shader draws lines up with where the real particle disk actually is.
+  uniform float uRingTiltRad;
+  uniform float uDiskInner;
+  uniform float uDiskOuter;
+  uniform float uDiskOpacity;
+  // Separate from uDiskOuter on purpose - see diskShade's comment. uDiskOuter
+  // (the real particle disk's true outer radius, ~10x horizonR by default)
+  // is used only to decide WHETHER a plane crossing counts as hitting the
+  // disk at all. uDiskColorOuter is a much tighter radius used only to
+  // normalize the color/alpha ramp, so the glow's visible extent stays
+  // contained even though the disk's true geometric extent is huge.
+  uniform float uDiskColorOuter;
+
+  // Simple hash-based procedural starfield - no textures/CPU geometry
+  // involved, just a pseudo-random threshold per direction "cell". This is
+  // a standard, well-known GLSL trick, not an attempt to sample the CPU
+  // Starfield class's actual star positions (which would require rendering
+  // it to a texture/cubemap first - the exact FBO complexity being avoided).
+  float hash13(vec3 p)
+  {
+    p = fract(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+  }
+
+  vec3 starColor(vec3 dir)
+  {
+    // Cell density must be high enough that lensing distortion has enough
+    // stars to bend for the effect to read at all - at 80.0 there were only
+    // ~200 stars across the whole sky (~10 on screen at 45deg FOV), nowhere
+    // near enough substrate to see bending. 600.0 gives ~11k stars sky-wide.
+    float scale = 600.0;
+    vec3 scaledPos = dir * scale;
+    vec3 cell = floor(scaledPos);
+    vec3 cellFrac = fract(scaledPos);
+
+    float h = hash13(cell);
+    float isStar = step(0.9975, h);
+
+    // Jitter the star's position within its cell and fall off smoothly
+    // around it, so each star reads as a soft round dot instead of a
+    // hard-edged filled square (not a physically rigorous 3D offset, just a
+    // cheap 2D jitter using two of the three fractional cell coordinates -
+    // fine for a non-physical procedural backdrop).
+    vec2 jitter = vec2(hash13(cell + vec3(11.1, 2.3, 7.7)), hash13(cell + vec3(3.3, 9.9, 1.1)));
+    float d = length(cellFrac.xy - jitter);
+    float glow = smoothstep(0.5, 0.0, d);
+
+    float brightness = hash13(cell + vec3(7.13, 3.71, 1.91));
+    return vec3(isStar * glow * (0.4 + 0.6 * brightness));
+  }
+
+  // Rotates a world-space offset from the black hole into the disk's local
+  // frame (tilt about X only) so its local Y is "height above/below the
+  // disk plane" and local XZ radius can be compared against the disk's
+  // inner/outer radii. uRingTiltRad is passed in as -2*ringRotationOffset,
+  // NOT -1x: BlackHole.draw() applies glRotatef(ringRotationOffset,...)
+  // once before drawing the sphere, then applies it AGAIN inside the pushed
+  // matrix before drawing the actual particle ring - so the real particle
+  // disk sits at 2x the configured tilt angle (the sphere doesn't reveal
+  // this since it's rotationally symmetric). Using -1x here would put this
+  // lensed-disk plane at half the real disk's tilt. This IS the doubled
+  // transform, matched exactly - unlike the CPU Doppler-beaming code
+  // elsewhere in this file, which only compensates for a single rotation
+  // and is documented there as drifting at large tilt values.
+  vec3 toDiskLocal(vec3 worldPos)
+  {
+    vec3 rel = worldPos - uBlackHolePos;
+    float c = cos(uRingTiltRad);
+    float s = sin(uRingTiltRad);
+    return vec3(rel.x, rel.y * c - rel.z * s, rel.y * s + rel.z * c);
+  }
+
+  // Mirrors ParticleAcceleration.update()'s core_heat/glow_peak/outer_dust
+  // color ramp (same formulas, same t = normalized radius in [0,1]). Alpha
+  // is loosely based on that method's per-particle alpha ramp but scaled by
+  // uDiskOpacity - the CPU disk looks bright because ~100k additively
+  // blended particles stack up per pixel, while this shader only samples a
+  // single plane crossing per pixel, so reusing the raw per-particle alpha
+  // (~0.15 peak) unscaled renders nearly invisibly against the starfield.
+  // uDiskOpacity (Lensing_Settings["Disk_Lensing_Opacity"], default 4.0)
+  // brings this up to something actually visible without going fully
+  // opaque - see diskShade's call site for how it's composited (translucent
+  // "over" blend, not a replacement for the particle disk drawn on top).
+  vec4 diskShade(float r, vec2 localXZ)
+  {
+    // Normalizing against uDiskColorOuter (a tight visual radius) rather
+    // than uDiskOuter (the disk's true ~10x-horizonR geometric extent) is
+    // the fix for two things at once: (1) a first attempt at spanning the
+    // disk's full true size made the glow a smooth continuous gradient
+    // reaching almost the whole screen - the real particle disk looks
+    // contained at that same true size only because it's SPARSE individual
+    // points, not a continuous gradient, so matching "true size" literally
+    // for a continuous shader effect looks far bigger than the sparse
+    // particle cloud at the same radius; (2) it lets the color ramp below
+    // (white core -> orange -> red) actually play out over a visually
+    // reasonable radius instead of being squeezed into the first few
+    // percent of an enormous true range.
+    float t = clamp((r - uDiskInner) / max(uDiskColorOuter - uDiskInner, 0.0001), 0.0, 1.0);
+    float core_heat = exp(-10.0 * t);
+    float glow_peak = exp(-4.0 * (t - 0.15) * (t - 0.15));
+    float outer_dust = exp(-1.5 * (1.0 - t) * (1.0 - t));
+    vec3 col;
+    col.r = clamp(outer_dust + glow_peak + core_heat, 0.0, 1.0);
+    col.g = clamp(glow_peak * 0.7 + core_heat, 0.0, 1.0);
+    col.b = clamp(core_heat * 0.7 + glow_peak * 0.2, 0.0, 1.0);
+    // Grain: without this, the shader glow is a perfectly smooth gradient
+    // sitting right next to the CPU particle disk's inherently speckled,
+    // grainy point cloud - the two visibly didn't read as the same medium.
+    // Reuse the existing hash13 (same one the starfield uses) on the
+    // world-space crossing position, at a scale comparable to the star
+    // cell size, to break up the smoothness into a speckled texture that
+    // sits closer to how the additive particle points actually look.
+    float grain = 0.55 + 0.65 * hash13(vec3(localXZ * 4.0, r * 0.7));
+    float alpha = clamp(uDiskOpacity * 0.15 * (1.0 - sqrt(t)) * grain, 0.0, 0.85);
+    return vec4(col, alpha);
+  }
+
+  void main()
+  {
+    // Reconstruct a world-space view ray for this pixel by unprojecting
+    // the NDC near/far points through the inverse projection then inverse
+    // modelview, dividing by w only at the very end (valid because the
+    // modelview matrix here is affine - its last row is [0,0,0,1] - so it
+    // doesn't touch the w produced by the perspective inverse-projection
+    // step). Standard "unproject" technique.
+    vec2 ndc = (gl_FragCoord.xy / uViewport) * 2.0 - 1.0;
+
+    vec4 nearW = uInvModelview * (uInvProjection * vec4(ndc, -1.0, 1.0));
+    vec4 farW  = uInvModelview * (uInvProjection * vec4(ndc,  1.0, 1.0));
+    nearW /= nearW.w;
+    farW  /= farW.w;
+
+    vec3 dir = normalize(farW.xyz - nearW.xyz);
+    vec3 pos = uCameraPos;
+
+    float horizonR = max(uEventHorizonRadius, 0.0001);
+    float horizonR2 = horizonR * horizonR;
+    float maxDist = max(uMaxDistance, 1.0);
+    float maxDist2 = maxDist * maxDist;
+
+    // NOTE: deliberately not using clamp(int, int, int) here - GLSL 120
+    // only guarantees clamp() for float/vec genTypes, and at least one
+    // real driver tested against (Intel, GLSL 4.60 compat context) resolves
+    // it to the float overload and then fails to implicitly convert the
+    // result back to int ("cannot convert from float to highp int"). Do it
+    // by hand instead.
+    int steps = uRayMarchSteps;
+    if (steps < 1) steps = 1;
+    if (steps > MAX_STEPS) steps = MAX_STEPS;
+
+    // Deflection scales with the event-horizon radius itself (real
+    // Schwarzschild deflection is ~ 2*Rs / impact-parameter), so bending
+    // strength stays proportionally correct if the user changes the Radius
+    // slider, rather than needing a re-tuned magic constant. NOTE: the Mass
+    // slider does NOT affect this - see CalculateUnitDist's docstring in the
+    // Python source, its default-mode return is algebraically independent
+    // of mass (the bhm terms cancel), so uEventHorizonRadius always equals
+    // the Radius slider value regardless of Mass.
+    float effectiveBend = uBendStrength * horizonR;
+
+    // Real deflection falls off as 1/impact-parameter and is only visually
+    // significant within a few Rs. Earlier passes (15x, 4x, 2x, 1.6x) kept
+    // leaving a visible gap between the sphere's edge and where the glow
+    // stops. This is a stylized approximation, not a rigorous geodesic
+    // solve, so - by explicit user request to have this hug the horizon as
+    // closely as possible - this now goes tighter than the "real" 1.5x
+    // photon-sphere radius that earlier passes treated as a hard floor.
+    // 1.35x keeps a thin but still-visible bending shell just outside the
+    // drawn sphere; fade starts at 1.05x, right at the sphere's own edge.
+    float influenceRadius = horizonR * 1.35;
+    float influenceFadeStart = horizonR * 1.05;
+
+    bool hitHorizon = false;
+    // Front-to-back alpha accumulation (standard "over" compositing) instead
+    // of stopping at the first disk crossing - the disk is optically thin
+    // (same translucent alpha as the CPU particle cloud, see diskShade), so
+    // a ray can graze it, keep bending, and cross it again further along
+    // its path (this is exactly the "far side wraps over the top" cue);
+    // stopping at the first hit would also make it opaque, which alone
+    // would hide the real particle disk drawn on top of this pass.
+    vec3 accumColor = vec3(0.0);
+    float accumAlpha = 0.0;
+    vec3 prevPos = pos;
+    // Caps how many plane crossings can contribute per ray. Without this, a
+    // ray traveling nearly parallel to the disk plane over the long march
+    // (out to uMaxDistance, hundreds of units) could re-cross it many times,
+    // and each crossing adding even a small amount of alpha compounds into a
+    // large total - this was the other half (along with uDiskColorOuter
+    // above) of why an earlier attempt at the disk's full true size covered
+    // almost the entire screen instead of staying near the hole.
+    int diskCrossCount = 0;
+
+    for (int i = 0; i < MAX_STEPS; i++)
+    {
+      if (i >= steps) break;
+
+      vec3 rel = pos - uBlackHolePos;
+      float dist2 = dot(rel, rel);
+
+      if (dist2 < horizonR2)
+      {
+        hitHorizon = true;
+        break;
+      }
+      if (dist2 > maxDist2)
+      {
+        break;
+      }
+
+      float dist = sqrt(dist2);
+
+      // Adaptive step size: fine near the hole (so a ray can't "tunnel"
+      // through the horizon or skip past the region where curvature
+      // actually matters in one oversized jump), coarse far away (where
+      // the ray is essentially straight) - lets a fixed step budget
+      // (uRayMarchSteps) cover the full uMaxDistance range. Coefficients
+      // tightened from an earlier 0.25/0.15/0.1 pass: at the default camera
+      // distance (~21 units) with horizonR=3, a 0.25 coefficient produced
+      // steps (~5) bigger than the horizon itself near closest approach,
+      // enough to jump clean past the strong-bending region and produce a
+      // chunky/asymmetric ring.
+      float stepSize = clamp(dist * 0.15, horizonR * 0.05, maxDist * 0.08);
+
+      if (dist < influenceRadius)
+      {
+        // 1.0 inside influenceFadeStart, smoothly down to 0.0 at
+        // influenceRadius - avoids a hard on/off boundary that would itself
+        // show up as a faint discontinuity ring in the star warping.
+        float falloff = 1.0 - smoothstep(influenceFadeStart, influenceRadius, dist);
+        vec3 accel = normalize(-rel) * (effectiveBend / max(dist2, 0.0001)) * falloff;
+        dir = normalize(dir + accel * stepSize);
+      }
+
+      prevPos = pos;
+      pos += dir * stepSize;
+
+      // Disk-plane crossing check: the accretion disk particles are drawn
+      // separately by the fixed-function pipeline with zero knowledge of
+      // this shader, so light bent around the hole never picked up the
+      // disk's image before - this is what puts the disk into the lensed
+      // path itself, including the "far side wraps over the top" look for
+      // rays that curve enough to cross the plane while still close to the
+      // hole. Detected via a sign change in local-Y between this step and
+      // the last (bisected once against the actual pos/prevPos - looking at
+      // local Y only tells us a crossing occurred somewhere on that
+      // segment, not exactly where, so a single supersample here would find
+      // a slightly-off radius on a curving segment; deemed acceptable for a
+      // real-time approximation given step sizes are already small this
+      // close to the disk).
+      vec3 prevLocal = toDiskLocal(prevPos);
+      vec3 curLocal = toDiskLocal(pos);
+      if (prevLocal.y * curLocal.y < 0.0)
+      {
+        float crossT = prevLocal.y / (prevLocal.y - curLocal.y);
+        vec3 crossLocal = mix(prevLocal, curLocal, crossT);
+        // toDiskLocal is a pure rotation of (worldPos - uBlackHolePos), so it
+        // preserves length; crossLocal.y is exactly 0 by construction of
+        // crossT, so length(crossLocal.xz) here also equals the true 3D
+        // distance from the black hole to the crossing point - directly
+        // comparable to influenceRadius/influenceFadeStart below without
+        // needing a separate distance computation.
+        float r = length(crossLocal.xz);
+        // The EXISTENCE gate (r > uDiskInner && r < uDiskOuter) matches the
+        // real particle disk's true full extent, so a crossing anywhere the
+        // real disk actually is can contribute. What actually shows up
+        // on-screen is separately controlled by diskShade's uDiskColorOuter-
+        // based alpha falloff (contained, not the full true radius) and the
+        // diskCrossCount cap just below (stops unbounded re-crossing alpha
+        // pileup over the long march) - see those two for why this doesn't
+        // repeat the "covers almost the whole screen" regression.
+        if (r > uDiskInner && r < uDiskOuter && diskCrossCount < 2)
+        {
+          diskCrossCount++;
+          vec4 disk = diskShade(r, crossLocal.xz);
+          float contribution = (1.0 - accumAlpha) * disk.a;
+          accumColor += contribution * disk.rgb;
+          accumAlpha += contribution;
+          // Deliberately no break (just capped via diskCrossCount above) -
+          // keep marching so a second crossing further along this bent path
+          // (or the horizon) still gets a chance to contribute/terminate.
+        }
+      }
+    }
+
+    // Composite the accumulated translucent disk glow over whatever's
+    // behind it: pure black if the ray eventually plunged into the horizon
+    // (this is what gives the sphere's silhouette a hard, readable edge -
+    // keep it pure black, don't tint this branch), otherwise the procedural
+    // starfield in whatever direction it escaped, lightly tinted with the
+    // same near-black used by Initalize's glClearColor. This pass draws a
+    // fullscreen opaque quad (alpha forced to 1.0 below) BEFORE the grid/
+    // sphere/disk each frame, so with lensing enabled (the default) it fully
+    // overwrites glClearColor - without this tint here, changing the clear
+    // color alone would have zero visible effect, since this quad covers
+    // every pixel of it. Matching the two keeps the sphere-vs-background
+    // contrast the same whether or not the shader is available.
+    vec3 background = hitHorizon ? vec3(0.0) : starColor(normalize(dir)) + vec3(0.02, 0.02, 0.04);
+    vec3 finalColor = accumColor + (1.0 - accumAlpha) * background;
+    gl_FragColor = vec4(finalColor, 1.0);
+  }
+  """
+
+  def __init__(self):
+    self.available = False
+    self.program = None
+    self.uniforms = {}
+
+    try:
+      self.program = compileProgram(
+        compileShader(self.VERTEX_SRC, GL_VERTEX_SHADER),
+        compileShader(self.FRAGMENT_SRC, GL_FRAGMENT_SHADER),
+      )
+      self.available = True
+    except Exception as e:
+      print(f"[GravitationalLensing] Shader compile/link failed - falling back to the CPU starfield. Error: {e}")
+      self.available = False
+      self.program = None
+
+    if self.available:
+      try:
+        for name in (
+          "uInvProjection", "uInvModelview", "uCameraPos", "uBlackHolePos",
+          "uEventHorizonRadius", "uBendStrength", "uRayMarchSteps",
+          "uMaxDistance", "uViewport", "uRingTiltRad", "uDiskInner", "uDiskOuter",
+          "uDiskOpacity", "uDiskColorOuter",
+        ):
+          self.uniforms[name] = glGetUniformLocation(self.program, name)
+      except Exception as e:
+        print(f"[GravitationalLensing] Failed to resolve uniform locations - falling back to the CPU starfield. Error: {e}")
+        self.available = False
+
+  def draw(self, screenSize, cameraPosition):
+    """Draws the fullscreen lensing background if the shader compiled and
+    Enable_Lensing is on. Returns True if it actually rendered (so the
+    caller can skip the redundant flat CPU Starfield draw that frame),
+    False otherwise (shader unavailable/disabled - caller should fall back
+    to Starfield.draw() as before)."""
+    settings = AppSettings.get("Lensing_Settings", {})
+    if not self.available or not settings.get("Enable_Lensing", True):
+      return False
+
+    bh_settings = AppSettings["BlackHole_Settings"]
+    event_horizon_radius = CalculateUnitDist(bh_settings["BlackHole_Mass"], bh_settings["BlackHole_Radius"])
+    bh_pos = bh_settings["BlackHole_Position"]
+    # Same inner/outer radii BlackHole.__init__ hands to ParticleAcceleration
+    # (eventHorizonRadius*1.2 .. eventHorizonRadius*Ring_Size), and the same
+    # tilt BlackHole.draw applies - keeps the shader's lensed disk image
+    # aligned with where the real particle disk is actually drawn.
+    ring_offset_deg = bh_settings["Rings"].get("BlackHole_RingRotationOffset", 90)
+    disk_inner = event_horizon_radius * 1.2
+    disk_outer = event_horizon_radius * bh_settings["Rings"]["Ring_Size"]
+    # Tight radius used ONLY to normalize diskShade's color/alpha ramp (see
+    # its comment) - deliberately much smaller than disk_outer so the full
+    # white-core-to-red-rim color transition plays out over a visually
+    # contained area instead of the first few percent of the true ~10x
+    # disk_outer range, and so the glow doesn't cover most of the screen.
+    disk_color_outer = event_horizon_radius * 3.0
+
+    # Snapshot this frame's actual camera transform (already applied via
+    # gluLookAt by the time runSetup calls us) BEFORE touching the matrix
+    # stacks below - this is what the shader needs to unproject pixels
+    # back into world space.
+    projection = np.array(glGetFloatv(GL_PROJECTION_MATRIX), dtype=np.float64).reshape(4, 4)
+    modelview = np.array(glGetFloatv(GL_MODELVIEW_MATRIX), dtype=np.float64).reshape(4, 4)
+    try:
+      # NOTE on layout: PyOpenGL's glGetFloatv(..._MATRIX) reshape already
+      # matches what glUniformMatrix4fv(transpose=GL_FALSE) expects back,
+      # so inverting this array directly and re-uploading it the same way
+      # round-trips to the correct inverse transform - no manual
+      # transposing needed (verified algebraically: OpenGL's matrix, as an
+      # operator on column vectors, is the transpose of this numpy array;
+      # inverting that transpose is the transpose of numpy.linalg.inv of
+      # the array itself, which is exactly what re-uploading the raw
+      # inverse the same way as the original produces).
+      inv_projection = np.linalg.inv(projection).astype(np.float32)
+      inv_modelview = np.linalg.inv(modelview).astype(np.float32)
+    except np.linalg.LinAlgError:
+      # Degenerate matrix (shouldn't happen with gluPerspective/gluLookAt,
+      # but be defensive) - skip this frame's lensing pass rather than feed
+      # garbage into the shader.
+      return False
+
+    glMatrixMode(GL_PROJECTION)
+    glPushMatrix()
+    glLoadIdentity()
+    glMatrixMode(GL_MODELVIEW)
+    glPushMatrix()
+    glLoadIdentity()
+
+    glDisable(GL_DEPTH_TEST)
+    glDepthMask(GL_FALSE)
+
+    glUseProgram(self.program)
+    glUniformMatrix4fv(self.uniforms["uInvProjection"], 1, GL_FALSE, inv_projection)
+    glUniformMatrix4fv(self.uniforms["uInvModelview"], 1, GL_FALSE, inv_modelview)
+    glUniform3f(self.uniforms["uCameraPos"], float(cameraPosition[0]), float(cameraPosition[1]), float(cameraPosition[2]))
+    glUniform3f(self.uniforms["uBlackHolePos"], float(bh_pos[0]), float(bh_pos[1]), float(bh_pos[2]))
+    glUniform1f(self.uniforms["uEventHorizonRadius"], float(event_horizon_radius))
+    glUniform1f(self.uniforms["uBendStrength"], float(settings.get("Bend_Strength", 2.0)))
+    glUniform1i(self.uniforms["uRayMarchSteps"], int(settings.get("Ray_March_Steps", 96)))
+    glUniform1f(self.uniforms["uMaxDistance"], float(settings.get("Max_Distance", 900.0)))
+    glUniform2f(self.uniforms["uViewport"], float(max(screenSize[0], 1)), float(max(screenSize[1], 1)))
+    # -2x, not -1x: BlackHole.draw() applies the tilt rotation twice (once
+    # before the sphere, again before the particle ring), so the real
+    # particle disk sits at 2x ring_offset_deg - see toDiskLocal's comment.
+    glUniform1f(self.uniforms["uRingTiltRad"], math.radians(-2.0 * float(ring_offset_deg)))
+    glUniform1f(self.uniforms["uDiskInner"], float(disk_inner))
+    glUniform1f(self.uniforms["uDiskOuter"], float(disk_outer))
+    glUniform1f(self.uniforms["uDiskColorOuter"], float(disk_color_outer))
+    glUniform1f(self.uniforms["uDiskOpacity"], float(settings.get("Disk_Lensing_Opacity", 4.0)))
+
+    glBegin(GL_QUADS)
+    glVertex2f(-1.0, -1.0)
+    glVertex2f(1.0, -1.0)
+    glVertex2f(1.0, 1.0)
+    glVertex2f(-1.0, 1.0)
+    glEnd()
+
+    # Critical: unbind the shader program, or every subsequent glBegin/glEnd
+    # fixed-function draw this frame (starfield fallback skip aside, the
+    # spacetime grid / black hole sphere / accretion disk all still use the
+    # fixed-function pipeline) would be run through this fragment shader too.
+    glUseProgram(0)
+
+    glDepthMask(GL_TRUE)
+    glEnable(GL_DEPTH_TEST)
+
+    glMatrixMode(GL_MODELVIEW)
+    glPopMatrix()
+    glMatrixMode(GL_PROJECTION)
+    glPopMatrix()
+    glMatrixMode(GL_MODELVIEW)
+
+    return True
+
 class Initalize:
   def __init__(self, screenSize=(512, 512)):
     cameraSettings = AppSettings["Camera_Settings"]
