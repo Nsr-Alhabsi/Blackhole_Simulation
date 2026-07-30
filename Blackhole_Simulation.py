@@ -459,9 +459,26 @@ class BlackHole:
       self.angle = np.random.uniform(0, np.pi * 2, self.n)
       self.height = np.random.uniform(-1, 1, self.n)
       self.height_factor = np.clip(np.random.normal(0, self.height_distribution, self.n), -0.5,  0.5)
-      self.dist = np.random.uniform(self.eventHorizonRadius, self.outer_limit, self.n)
-      
-      self.last_radius_amounut = self.radius
+      # Radial placement biased toward the outer disk relative to plain
+      # uniform-in-r (which put particle DENSITY at 1/r - each successive
+      # annulus has more area but the same particle count, so the disk read
+      # as a thin haze rather than a solid-looking ring), but NOT fully
+      # area-uniform (r = sqrt(uniform(inner^2, outer^2))) either - that
+      # profile equalizes density everywhere by moving mass from the inner
+      # disk to the (mostly off-frustum, at default zoom) outer rim: with
+      # this disk's inner/outer radii, full area-uniform put only ~4% of
+      # particles inside r=9 versus ~20% for plain uniform-in-r, which
+      # gutted the bright, glow_peak/core_heat-dominated inner region that
+      # Finding 1 was actually about. The u**0.7 exponent below lands
+      # between the two (~8% inside r=9) - denser than pure area-uniform in
+      # the inner disk, still meaningfully less inner-crowded than the
+      # original 1/r falloff.
+      self.dist = self.eventHorizonRadius + (self.outer_limit - self.eventHorizonRadius) * np.random.uniform(0, 1, self.n) ** 0.7
+      # Stable per-particle brightness jitter - generated once (here and in
+      # generate_particles) rather than every frame, so particles don't flicker.
+      self.variation = np.random.uniform(0.8, 1.2, self.n)
+
+      self.last_radius_amount = self.radius
       self.gas_text_id = self.create_gas_texture()
       
       self.color = [1, 1, 1, 1]
@@ -470,14 +487,26 @@ class BlackHole:
       self.angle = np.random.uniform(0, np.pi * 2, self.n)
       self.height = np.random.uniform(-1, 1, self.n)
       self.height_factor = np.clip(np.random.normal(0, self.height_distribution, self.n), -0.5, 0.5)
-      self.dist = np.random.uniform(self.eventHorizonRadius, self.outer_limit, self.n)
-    
+      # Radial placement - see the matching comment in __init__.
+      self.dist = self.eventHorizonRadius + (self.outer_limit - self.eventHorizonRadius) * np.random.uniform(0, 1, self.n) ** 0.7
+      self.variation = np.random.uniform(0.8, 1.2, self.n)
+
     def update(self):
       self.n = AppSettings["BlackHole_Settings"]["Rings"].get("Particle_Amount", 50000)
       self.radius = AppSettings["BlackHole_Settings"]["BlackHole_Radius"]
-      self.eventHorizonRadius = CalculateUnitDist(AppSettings["BlackHole_Settings"]["BlackHole_Mass"], self.radius)
-      self.outer_limit = self.eventHorizonRadius * AppSettings["BlackHole_Settings"]["Rings"]["Ring_Size"]
-      
+      # BlackHole.__init__ constructs this object with eventHorizonRadius*1.2
+      # (so the disk's inner edge sits outside the true horizon, matching the
+      # shader's uDiskInner) - this recompute must apply the same *1.2 factor
+      # or it silently desyncs the disk's inner-edge/respawn-floor radius from
+      # what the shader assumes every frame after the first. outer_limit,
+      # however, must stay derived from the RAW (un-multiplied) horizon
+      # radius - it has to keep matching BlackHole.ISCO_OuterDiskEdge_Radius
+      # and GravitationalLensing.draw's disk_outer, which are both
+      # raw_horizon * Ring_Size, not (raw_horizon*1.2) * Ring_Size.
+      raw_horizon_radius = CalculateUnitDist(AppSettings["BlackHole_Settings"]["BlackHole_Mass"], self.radius)
+      self.eventHorizonRadius = raw_horizon_radius * 1.2
+      self.outer_limit = raw_horizon_radius * AppSettings["BlackHole_Settings"]["Rings"]["Ring_Size"]
+
       self.SOL = CalculateUnitDist(AppSettings["BlackHole_Settings"]["BlackHole_Mass"], AppSettings["BlackHole_Settings"]["BlackHole_Radius"], ReturnToUnit=True, UnitAmount=299792458)
       
       self.aspect_ratio = 0.05
@@ -485,11 +514,11 @@ class BlackHole:
       self.max_disk_thickness_opengl = self.outer_limit * self.aspect_ratio
       self.half_height_opengl = self.max_disk_thickness_opengl / 2.0
       
-      if self.last_amount != self.n or self.height_distribution != self.last_height_amount or self.radius != self.last_radius_amounut:
+      if self.last_amount != self.n or self.height_distribution != self.last_height_amount or self.radius != self.last_radius_amount:
         self.generate_particles()
         self.last_amount = self.n
         self.last_height_amount = self.height_distribution
-        self.last_radius_amounut = self.radius
+        self.last_radius_amount = self.radius
       
       self.pos = np.zeros((self.n, 3), dtype=np.float32)
       self.colors = np.zeros((self.n, 4), dtype=np.float32)
