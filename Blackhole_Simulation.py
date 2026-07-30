@@ -1,18 +1,17 @@
 #NOTE: This script was made by Nasser ALHABSI | DO NOT COPY AND GET CREDITS FOR MY SCRIPT
 #NOTE: Gmail: nasserhabsssiii@gmail.com | Github: Nsr-Alhabsi
 #NOTE: This is a control panel for my future programmers or anyone just looking around to mess with some numbers
-import pygame 
+import pygame
 import math
 import copy
 import customtkinter as ctk
 import numpy as np
 np.set_printoptions(suppress=True, precision=4)
 
-from pygame.locals import * 
+from pygame.locals import *
 from OpenGL.GL import *
 from OpenGL.GLU import *
-from OpenGL.GLUT import *
-from random import uniform
+from OpenGL.GL.shaders import compileProgram, compileShader
 
 AppSettings = {
   "Display_Settings": {
@@ -45,8 +44,8 @@ AppSettings = {
     "LightBeam_Count": math.sqrt(1000),
     "Rings": {
       "Particle_Distribution": 0.2,
-      "Particle_Size": 1.5,
-      "Particle_Amount": 100000,
+      "Particle_Size": 2.5,
+      "Particle_Amount": 180000,
       "Ring_Size": 10,
       "BlackHole_RingRotationOffset": 10,
     },
@@ -63,6 +62,50 @@ AppSettings = {
     "Curvature_Strength": 30.0,
     "Smoothing_Factor": 1,
     "Show_Horizon_Limit": False
+  },
+  "Starfield_Settings": {
+    "Enable_Starfield": True,
+    "Star_Count": 6000,
+    "Star_Radius": 900.0,
+    "Min_Brightness": 0.25,
+    "Max_Brightness": 1.0,
+    "Min_Point_Size": 1.0,
+    "Max_Point_Size": 3.0,
+  },
+  "Lensing_Settings": {
+    "Enable_Lensing": True,
+    # Dimensionless multiplier - the shader scales this by the black hole's
+    # event-horizon radius (CalculateUnitDist-derived, in scene units) each
+    # frame so the visual bend strength stays proportional to the hole's
+    # actual configured Radius rather than being an arbitrary constant. Note:
+    # this tracks the Radius slider only, not Mass - see CalculateUnitDist's
+    # docstring for why the Mass slider doesn't change the horizon's size.
+    # 1.0 is calibrated to match real Schwarzschild deflection (worked out
+    # by hand via the impulse approximation: this shader's inverse-square
+    # accel of magnitude Bend_Strength*Rs/r^2 integrates to a total bend
+    # angle of 2*Bend_Strength*Rs/b, and real deflection is 2*Rs/b - so
+    # Bend_Strength=1.0 is the physically-matched value; higher exaggerates
+    # the effect for visual punch, lower is subtler. Raised to 3.0 by
+    # request - now that the bending zone (influenceRadius) is tightened
+    # close to the horizon, the physically-accurate strength within that
+    # thin shell read as barely-there; exaggerating the bend itself (rather
+    # than widening the zone again, which previously caused the glow to
+    # spread too far out) keeps the effect visually obvious while staying
+    # close to the hole.
+    "Bend_Strength": 3.0,
+    "Ray_March_Steps": 96,
+    # How far (scene units) an unbent ray must travel before it's considered
+    # "escaped" and gets shaded with the procedural starfield instead of
+    # being marched further - matches Starfield_Settings' Star_Radius.
+    "Max_Distance": 900.0,
+    # Multiplier on the shader's lensed-disk alpha ramp. The CPU particle
+    # disk looks bright because ~100k additively-blended particles stack up
+    # per pixel; the shader draws a single sampled crossing per pixel, so
+    # the same per-particle alpha (~0.15 peak) used unscaled is nearly
+    # invisible against the starfield - this is what makes the lensed image
+    # actually visible rather than being dominated by the un-lensed CPU
+    # cloud. ~4.0 gives a peak opacity around 0.6 at the disk's inner edge.
+    "Disk_Lensing_Opacity": 4.0,
   }
 }
 
