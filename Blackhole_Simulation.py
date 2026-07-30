@@ -540,9 +540,14 @@ class BlackHole:
         
         self.height_factor[mask] = np.clip(np.random.normal(0, self.height_distribution, num_respawn), -0.5, 0.5)
       
-      self.pos[:, 0] = self.dist * np.cos(self.angle * self.velocity)
+      # Position must come from the accumulated angle alone - multiplying by
+      # self.velocity here would make azimuth jump around instead of advancing
+      # smoothly, since velocity is a per-particle magnitude, not a rate.
+      sin_theta = np.sin(self.angle)
+      cos_theta = np.cos(self.angle)
+      self.pos[:, 0] = self.dist * cos_theta
       self.pos[:, 1] = self.dist * (self.dist * self.aspect_ratio) * self.height_factor
-      self.pos[:, 2] = self.dist * np.sin(self.angle * self.velocity)
+      self.pos[:, 2] = self.dist * sin_theta
       
       t = np.clip((self.dist - self.eventHorizonRadius) / (self.outer_limit - self.eventHorizonRadius), 0, 1)
       
