@@ -291,6 +291,109 @@ class Floor:
     glLineWidth(1.0)
     glDisable(GL_BLEND)
 
+class Starfield:
+  """Static background starfield rendered on a large sphere around the scene.
+  Purely cosmetic/atmospheric - generated once and drawn first each frame so
+  it never occludes or gets depth-tested against the actual scene geometry."""
+
+  def __init__(self):
+    settings = AppSettings.get("Starfield_Settings", {})
+    self.count = max(0, int(settings.get("Star_Count", 6000)))
+    self.radius = settings.get("Star_Radius", 900.0)
+    self.min_brightness = settings.get("Min_Brightness", 0.25)
+    self.max_brightness = settings.get("Max_Brightness", 1.0)
+    self.min_point_size = settings.get("Min_Point_Size", 1.0)
+    self.max_point_size = settings.get("Max_Point_Size", 3.0)
+
+    self.tiers = []
+    self._generate_stars()
+
+  def _generate_stars(self):
+    """Builds the star positions/colors once. Stars are grouped into a few
+    size tiers (most stars small+dim, a few large+bright) because legacy
+    fixed-function GL_POINTS can't vary point size per-vertex without a
+    shader - glPointSize is a single global state per glDrawArrays call."""
+    if self.count <= 0:
+      return
+
+    tier_fractions = [0.75, 0.20, 0.05]
+    tier_sizes = [
+      self.min_point_size,
+      (self.min_point_size + self.max_point_size) * 0.5,
+      self.max_point_size,
+    ]
+
+    remaining = self.count
+    last_idx = len(tier_fractions) - 1
+    for i, frac in enumerate(tier_fractions):
+      if i == last_idx:
+        n = remaining
+      else:
+        n = min(int(self.count * frac), remaining)
+        remaining -= n
+
+      if n <= 0:
+        continue
+
+      theta = np.random.uniform(0, 2 * np.pi, n)
+      phi = np.arccos(np.random.uniform(-1.0, 1.0, n))
+
+      pos = np.zeros((n, 3), dtype=np.float32)
+      pos[:, 0] = self.radius * np.sin(phi) * np.cos(theta)
+      pos[:, 1] = self.radius * np.sin(phi) * np.sin(theta)
+      pos[:, 2] = self.radius * np.cos(phi)
+
+      brightness = np.random.uniform(self.min_brightness, self.max_brightness, n).astype(np.float32)
+      colors = np.zeros((n, 4), dtype=np.float32)
+      colors[:, 0] = np.clip(brightness * np.random.uniform(0.85, 1.0, n), 0, 1)
+      colors[:, 1] = np.clip(brightness * np.random.uniform(0.85, 1.0, n), 0, 1)
+      colors[:, 2] = np.clip(brightness * np.random.uniform(0.9, 1.0, n), 0, 1)
+      colors[:, 3] = 1.0
+
+      self.tiers.append((pos, colors, tier_sizes[i], n))
+
+  def draw(self):
+    # Mirrors ParticleAcceleration's dirty-check pattern: re-read settings
+    # every frame (consistent with how the rest of the file behaves so the
+    # panel can drive it later) but only rebuild the (potentially large)
+    # position/color arrays when Star_Count or Star_Radius actually changed.
+    settings = AppSettings.get("Starfield_Settings", {})
+    new_count = max(0, int(settings.get("Star_Count", self.count)))
+    new_radius = settings.get("Star_Radius", self.radius)
+    if new_count != self.count or new_radius != self.radius:
+      self.count = new_count
+      self.radius = new_radius
+      self.min_brightness = settings.get("Min_Brightness", self.min_brightness)
+      self.max_brightness = settings.get("Max_Brightness", self.max_brightness)
+      self.min_point_size = settings.get("Min_Point_Size", self.min_point_size)
+      self.max_point_size = settings.get("Max_Point_Size", self.max_point_size)
+      self.tiers = []
+      self._generate_stars()
+
+    if not self.tiers:
+      return
+
+    glDepthMask(GL_FALSE)
+    glDisable(GL_TEXTURE_2D)
+    glEnable(GL_POINT_SMOOTH)
+    glEnable(GL_BLEND)
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+
+    glEnableClientState(GL_VERTEX_ARRAY)
+    glEnableClientState(GL_COLOR_ARRAY)
+
+    for pos, colors, size, n in self.tiers:
+      glPointSize(size)
+      glVertexPointer(3, GL_FLOAT, 0, pos)
+      glColorPointer(4, GL_FLOAT, 0, colors)
+      glDrawArrays(GL_POINTS, 0, n)
+
+    glDisableClientState(GL_COLOR_ARRAY)
+    glDisableClientState(GL_VERTEX_ARRAY)
+    glPointSize(1.0)
+    glDisable(GL_BLEND)
+    glDepthMask(GL_TRUE)
+
 def CalculateUnitDist(bhm, radius, ReturnKmPerUnit=False, ReturnToUnit=False, UnitAmount=0) -> float:
   constant_g = 6.67430e-11
   constant_c = 299792458
