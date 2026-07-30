@@ -1276,11 +1276,25 @@ class Initalize:
     else:
       target_res = screenSize
 
+    self.flags = flags
     self.screen = pygame.display.set_mode(target_res, flags)
-    
+
+    # Sanity check that shaders are even usable on this driver before the
+    # GravitationalLensing class tries to compile one - printed once at
+    # startup purely for diagnostics (e.g. if lensing silently falls back
+    # to the CPU starfield, this line tells you why).
+    try:
+      gl_version = glGetString(GL_VERSION)
+      glsl_version = glGetString(GL_SHADING_LANGUAGE_VERSION)
+      gl_version = gl_version.decode() if isinstance(gl_version, bytes) else gl_version
+      glsl_version = glsl_version.decode() if isinstance(glsl_version, bytes) else glsl_version
+      print(f"[GL] Version: {gl_version} | GLSL: {glsl_version}")
+    except Exception as e:
+      print(f"[GL] Could not query GL/GLSL version: {e}")
+
     info = pygame.display.Info()
     self.screenSize = [info.current_w, info.current_h]
-    
+
     glViewport(0, 0, self.screenSize[0], self.screenSize[1])
     
     glMatrixMode(GL_PROJECTION)
@@ -1294,7 +1308,16 @@ class Initalize:
     
     cam_offset = cameraSettings.get("Camera_Offset", [0.0, 0.0, -100.0])
     glTranslatef(*cam_offset)
-    
+
+    # Slightly brighter than pure black (was 0.01/0.01/0.02) so the pure-black
+    # BlackHole sphere (self.color = [0,0,0,1]) has something to contrast
+    # against when the lensing shader is unavailable/disabled and this clear
+    # color is what's actually visible - still reads as near-black/space-like.
+    # GravitationalLensing.FRAGMENT_SRC's escaped-ray background is tinted to
+    # match this same value, since with lensing enabled (the default) that
+    # shader's fullscreen quad overwrites every pixel of this clear color.
+    glClearColor(0.02, 0.02, 0.04, 1.0)
+
     glEnable(GL_BLEND)
     glEnable(GL_LINE_SMOOTH)
     glEnable(GL_DEPTH_TEST)
@@ -1310,12 +1333,38 @@ class Initalize:
     self.mouseSensitivity = cameraSettings["Camera_Rotation_Sensitivity"]
     self.touches = {}
     self.prev_dist = 0
-  
+
+  def handleResize(self, width, height):
+    """Re-syncs the GL drawable and glViewport/gluPerspective (and
+    self.screenSize) to the window's actual size. pygame's OPENGL Surface
+    doesn't automatically track a native window resize - self.screen stays
+    bound to the drawable created at startup until set_mode() is called
+    again, so re-calling it here is what actually grows the GL backbuffer;
+    without it, glViewport just re-clips the same old-sized buffer no
+    matter what numbers it's given, which is why maximizing left the
+    rendered scene pinned at its original size while only the window
+    chrome around it grew."""
+    cameraSettings = AppSettings["Camera_Settings"]
+    width, height = max(width, 1), max(height, 1)
+
+    self.screen = pygame.display.set_mode((width, height), self.flags)
+    self.screenSize = [width, height]
+    glViewport(0, 0, width, height)
+
+    glMatrixMode(GL_PROJECTION)
+    glLoadIdentity()
+    gluPerspective(cameraSettings["Camera_FOV"], width / height, 0.1, 2000.0)
+    glMatrixMode(GL_MODELVIEW)
+    glLoadIdentity()
+
   def checkInput(self):
     for event in pygame.event.get():
         if event.type == pygame.QUIT:
           self.running = False
-        
+
+        if event.type == pygame.VIDEORESIZE:
+          self.handleResize(event.w, event.h)
+
         if event.type == pygame.FINGERDOWN:
           self.touches[event.finger_id] = [event.x, event.y]
         elif event.type == pygame.FINGERMOTION:
@@ -1415,15 +1464,28 @@ class Initalize:
     self.PanelSettings = BlackHoleControls()
     self.SpaceTimeSimulation = Floor()
     self.BlackHoleSimulation = BlackHole()
-    
+    self.StarfieldSimulation = Starfield()
+    self.LensingSimulation = GravitationalLensing()
+
   def runSetup(self):
     self.SortObjects()
-    
+
     while self.running:
       AppSettings.update(self.PanelSettings.update())
-      
+
       self.checkInput()
-      
+
+      # Polled as a fallback alongside the VIDEORESIZE handler in checkInput:
+      # OS-triggered size changes (maximizing, Windows snap) don't reliably
+      # deliver a VIDEORESIZE event for every OPENGL/SDL2 window on every
+      # platform. Reads the actual native window size via
+      # pygame.display.get_window_size() rather than self.screen.get_size() -
+      # that Surface is exactly what handleResize's set_mode() call refreshes,
+      # so comparing against it would never observe a pending resize.
+      current_size = pygame.display.get_window_size()
+      if list(current_size) != self.screenSize:
+        self.handleResize(*current_size)
+
       glLoadIdentity()
       px, py, pz = self.cameraPosition
       
@@ -1440,14 +1502,35 @@ class Initalize:
       glCameraPosition = self.cameraPosition
       
       glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
-      
+
+      # The lensing pass draws its own procedural starfield (bent around the
+      # black hole) as an opaque fullscreen background layer; if it actually
+      # rendered this frame, the flat CPU Starfield underneath would be
+      # entirely covered anyway, so skip that draw call. If lensing is
+      # unavailable (shader failed to compile) or disabled, fall back to the
+      # original CPU starfield exactly as before.
+      # Must pass self.screenSize here, NOT an independently-queried size
+      # (e.g. self.screen.get_size()) - the shader's gl_FragCoord/uViewport
+      # divide has to match the exact dimensions glViewport was actually
+      # called with (see handleResize), or the two disagree on where NDC
+      # (0,0) sits on screen and the shader's ray-marched black hole renders
+      # offset from the real mesh instead of directly behind it.
+      lensing_rendered = self.LensingSimulation.draw(self.screenSize, self.cameraPosition)
+
+      if not lensing_rendered and AppSettings.get("Starfield_Settings", {}).get("Enable_Starfield", True):
+        self.StarfieldSimulation.draw()
+
       self.SpaceTimeSimulation.drawWarpedSpacetime()
-      
+
       glPushMatrix()
       self.BlackHoleSimulation.draw()
       glPopMatrix()
-      
+
       pygame.display.flip()
       self.clock.tick(AppSettings["Display_Settings"]["FPS"])
+
+      self.frameCount = getattr(self, "frameCount", 0) + 1
+      if self.frameCount % 60 == 0:
+        print(f"[FPS] {self.clock.get_fps():.1f}")
 
 Initalize(AppSettings["Display_Settings"]["Screen_Size"]).runSetup()
